@@ -1,0 +1,342 @@
+// 2026 © Vito Santarsiero 
+//@version=6
+indicator('V-Profile Delta Range', 'V-PDR', overlay = true, max_bars_back = 1500, max_boxes_count = 500, max_lines_count = 500)
+
+// ============================================================================
+// [01] INPUTS & CONFIGURATION
+// ============================================================================
+
+disp_mode = display.all - display.status_line
+const float mult1 = 1.0
+const float mult2 = 2.0
+const float mult3 = 3.0
+
+profile_mode = input.string('CVD', 'Select Profile Mode', options = ['Standard', 'CVD', 'Disable'], tooltip = 'Select histogram overlay mode: Volume, CVD Net Delta, or Disable.', display = disp_mode)
+show_vp = profile_mode == 'Standard'
+show_cvd = profile_mode == 'CVD'
+
+rpLN_inp = input.int(200, 'Lookback Range', minval = 10, maxval = 1500, step = 10, display = disp_mode)
+rpNR = input.int(24, 'Row Size', minval = 10, maxval = 100, step = 5, display = disp_mode)
+
+vwap_avc_color = input.color(#5d606b, 'Volume Base Color', display = disp_mode)
+buy_master = input.color(#4caf50, 'Positive Delta', display = disp_mode)
+sell_master = input.color(#ef5350, 'Negative Delta', display = disp_mode)
+color vpHVC = #ffeb3b
+color ice_master = vpHVC
+color baseBandColor = vwap_avc_color
+color vpAVC = vwap_avc_color
+int base_transparency = 70
+int cvd_trans_high = 30
+
+string line_style = 'Dashed'
+delta_eff = 30.0
+lock_len = 5
+rpW = 0.13
+vpHO = 13
+vpHVT = 0.45
+vpLVT = 0.45
+
+G_VWAP = 'VWAP & MARKET STRUCTURE'
+vwap_anchor_input = input.string('Disabled', 'VWAP Anchor TF', options = ['Disabled', 'Daily', 'Week', 'Month', 'Quarter', 'Year'], group = G_VWAP, tooltip = 'Anchor timeframe for VWAP and Standard Deviation Bands.', display = disp_mode)
+show_shapes = input.string('Enable', 'Heatmap Bubbles', options = ['Enable', 'Disable'], group = G_VWAP, tooltip = 'Bubbles: Green (Buy Delta), Red (Sell Delta), Yellow (Absorption/Iceberg).', display = disp_mode) == 'Enable'
+z_thresh = input.float(1.0, 'Z-Score Threshold', step = 0.1, group = G_VWAP, tooltip = 'Volume Z-Score threshold to isolate institutional activity.', display = disp_mode)
+
+// ============================================================================
+// [02] VWAP & ANCHORED DEVIATION BANDS
+// ============================================================================
+
+get_mins(string tf) =>
+    switch tf
+        'Daily' => 1440
+        'Week' => 10080
+        'Month' => 43200
+        'Quarter' => 129600
+        'Year' => 518400
+        => 0
+
+bool vwap_enabled = vwap_anchor_input != 'Disabled'
+int anchor_mins = get_mins(vwap_anchor_input)
+int chart_mins = timeframe.isdwm ? timeframe.isdaily ? 1440 : timeframe.isweekly ? 10080 : 43200 : timeframe.multiplier
+bool run_vwap = vwap_enabled and anchor_mins >= chart_mins
+
+bool vwap_is_new_period = switch vwap_anchor_input
+    'Daily' => timeframe.change('D')
+    'Week' => timeframe.change('W')
+    'Month' => timeframe.change('M')
+    'Quarter' => timeframe.change('3M')
+    'Year' => timeframe.change('12M')
+    => false
+
+var float sumSrcVol = 0.0
+var float sumVol = 0.0
+var float sumSrc2Vol = 0.0
+
+float vwap_val = na
+float stdevAbs = na
+
+if run_vwap
+    if vwap_is_new_period
+        sumSrcVol := 0.0
+        sumVol := 0.0
+        sumSrc2Vol := 0.0
+        sumSrc2Vol
+
+    float hlc3_vol = hlc3 * volume
+    float hlc3_sq_vol = hlc3 * hlc3 * volume
+
+    sumSrcVol := sumSrcVol + hlc3_vol
+    sumVol := sumVol + volume
+    sumSrc2Vol := sumSrc2Vol + hlc3_sq_vol
+
+    if sumVol > 0.0
+        vwap_val := sumSrcVol / sumVol
+        float variance = math.max(0.0, sumSrc2Vol / sumVol - vwap_val * vwap_val)
+        stdevAbs := math.sqrt(variance)
+        stdevAbs
+
+float upper_b1 = run_vwap and not na(vwap_val) and not na(stdevAbs) ? vwap_val + stdevAbs * mult1 : na
+float lower_b1 = run_vwap and not na(vwap_val) and not na(stdevAbs) ? vwap_val - stdevAbs * mult1 : na
+
+float upper_b2 = run_vwap and not na(vwap_val) and not na(stdevAbs) ? vwap_val + stdevAbs * mult2 : na
+float lower_b2 = run_vwap and not na(vwap_val) and not na(stdevAbs) ? vwap_val - stdevAbs * mult2 : na
+
+float upper_b3 = run_vwap and not na(vwap_val) and not na(stdevAbs) ? vwap_val + stdevAbs * mult3 : na
+float lower_b3 = run_vwap and not na(vwap_val) and not na(stdevAbs) ? vwap_val - stdevAbs * mult3 : na
+
+float vwap_draw = vwap_is_new_period ? na : vwap_val
+float upper_b1_d = vwap_is_new_period ? na : upper_b1
+float lower_b1_d = vwap_is_new_period ? na : lower_b1
+float upper_b2_d = vwap_is_new_period ? na : upper_b2
+float lower_b2_d = vwap_is_new_period ? na : lower_b2
+float upper_b3_d = vwap_is_new_period ? na : upper_b3
+float lower_b3_d = vwap_is_new_period ? na : lower_b3
+
+// ============================================================================
+// [03] LOWER TIMEFRAME DELTA & ORDER FLOW
+// ============================================================================
+
+auto_res = timeframe.isintraday ? timeframe.multiplier <= 15 ? '1' : '5' : timeframe.isdaily ? '15' : '60'
+[upvol, dnvol] = request.security_lower_tf(syminfo.tickerid, auto_res, [close > open ? volume : 0.0, close < open ? volume : 0.0])
+
+float delta = 0.0
+if not na(upvol) and upvol.size() > 0 and not na(dnvol) and dnvol.size() > 0
+    delta := upvol.sum() - dnvol.sum()
+    delta
+
+float d_eff = volume > 0.0 ? delta / volume * 100.0 : 0.0
+
+// ============================================================================
+// [04] INSTITUTIONAL Z-SCORE & CLUSTER ANALYSIS
+// ============================================================================
+
+int volLookback = timeframe.isintraday ? timeframe.multiplier <= 5 ? 60 : 30 : 20
+float v_ema = ta.ema(volume, volLookback)
+float v_stdev = ta.stdev(volume, volLookback)
+float v_zscore = v_stdev > 0.0 ? (volume - v_ema) / v_stdev : 0.0
+bool vol_valid = v_zscore > z_thresh and volume > v_ema
+
+float true_range = math.max(high - low, math.max(math.abs(high - close[1]), math.abs(low - close[1])))
+float fast_tr_ema = ta.ema(true_range, 14)
+bool range_valid = high - low > fast_tr_ema * 0.5
+
+bool is_vwap_valid = run_vwap and not na(vwap_val) and not na(stdevAbs)
+float ref_upper_band = upper_b3
+float ref_lower_band = lower_b3
+
+bool base_shock_bull = is_vwap_valid and low < low[1] and close > close[1] and low <= ref_lower_band and vol_valid and range_valid
+bool base_shock_bear = is_vwap_valid and high > high[1] and close < close[1] and high >= ref_upper_band and vol_valid and range_valid
+bool is_shock_bar = base_shock_bull or base_shock_bear
+
+var int lockout_counter = 0
+if lockout_counter > 0
+    lockout_counter := lockout_counter - 1
+    lockout_counter
+
+int cluster_level = 0
+bool is_iceberg_absorption = false
+
+if lockout_counter == 0
+    if is_shock_bar or math.abs(d_eff) > delta_eff * 1.5 and vol_valid
+        cluster_level := 3
+        lockout_counter := lock_len
+        if base_shock_bull and delta < 0.0 or base_shock_bear and delta > 0.0
+            is_iceberg_absorption := true
+            is_iceberg_absorption
+    else if vol_valid and (math.abs(d_eff) > delta_eff or is_vwap_valid and (high >= vwap_val + stdevAbs or low <= vwap_val - stdevAbs))
+        cluster_level := 2
+        cluster_level
+    else if vol_valid
+        cluster_level := 1
+        cluster_level
+
+color delta_dominant_color = is_iceberg_absorption ? ice_master : delta >= 0.0 ? buy_master : sell_master
+
+// ============================================================================
+// [05] DYNAMIC KEY LEVELS & LINE EXTENSIONS
+// ============================================================================
+
+var array<line> active_lines = array.new<line>()
+bool create_lines = line_style != 'None'
+
+string selected_style = switch line_style
+    'Solid' => line.style_solid
+    'Dashed' => line.style_dashed
+    'Dotted' => line.style_dotted
+    => line.style_solid
+
+float plot_pos = hl2
+
+if cluster_level == 3 and create_lines
+    line new_line = line.new(x1 = bar_index, y1 = plot_pos, x2 = bar_index + 10, y2 = plot_pos, xloc = xloc.bar_index, extend = extend.right, color = delta_dominant_color, style = selected_style, width = 1)
+    array.push(active_lines, new_line)
+
+if array.size(active_lines) > 0 and create_lines
+    for i = array.size(active_lines) - 1 to 0 by 1
+        line current_line = array.get(active_lines, i)
+        float line_price = line.get_y1(current_line)
+
+        if low <= line_price and high >= line_price and line.get_x1(current_line) != bar_index
+            line.set_extend(current_line, extend.none)
+            line.set_x2(current_line, bar_index)
+            line.set_color(current_line, color.new(color.black, 0))
+            array.remove(active_lines, i)
+
+// ============================================================================
+// [06] MAIN CHART PLOTS & SHAPES
+// ============================================================================
+
+bool is_lvl1 = cluster_level == 1
+bool is_lvl2 = cluster_level == 2
+bool is_lvl3 = cluster_level == 3
+
+plotshape(show_shapes and is_lvl1 ? plot_pos : na, title = 'Lvl 1 - Delta Alert', style = shape.diamond, location = location.absolute, color = color.new(delta_dominant_color, 50), size = size.tiny)
+plotshape(show_shapes and is_lvl2 ? plot_pos : na, title = 'Lvl 2 - Cluster Pressure', style = shape.circle, location = location.absolute, color = color.new(delta_dominant_color, 35), size = size.tiny)
+plotshape(show_shapes and is_lvl3 ? plot_pos : na, title = 'Lvl 3 - Shock OrderFlow', style = shape.circle, location = location.absolute, color = delta_dominant_color, size = size.small)
+
+plot(run_vwap ? vwap_draw : na, 'VWAP Line', color = color.new(baseBandColor, 0), force_overlay = true, linewidth = 1, style = plot.style_linebr)
+
+plot(run_vwap ? upper_b1_d : na, 'UB1 (+1 StDev)', color = color.new(baseBandColor, 40), force_overlay = true, linewidth = 1, style = plot.style_linebr)
+plot(run_vwap ? lower_b1_d : na, 'LB1 (-1 StDev)', color = color.new(baseBandColor, 40), force_overlay = true, linewidth = 1, style = plot.style_linebr)
+
+plot(run_vwap ? upper_b2_d : na, 'UB2 (+2 StDev)', color = color.new(baseBandColor, 50), force_overlay = true, linewidth = 1, style = plot.style_linebr)
+plot(run_vwap ? lower_b2_d : na, 'LB2 (-2 StDev)', color = color.new(baseBandColor, 50), force_overlay = true, linewidth = 1, style = plot.style_linebr)
+
+plot(run_vwap ? upper_b3_d : na, 'UB3 (+3 StDev)', color = color.new(baseBandColor, 60), force_overlay = true, linewidth = 1, style = plot.style_linebr)
+plot(run_vwap ? lower_b3_d : na, 'LB3 (-3 StDev)', color = color.new(baseBandColor, 60), force_overlay = true, linewidth = 1, style = plot.style_linebr)
+
+// ============================================================================
+// [07] VOLUME PROFILE & CVD OVERLAY MATRIX
+// ============================================================================
+
+var array<float> rpVST = array.new_float(rpNR, 0.0)
+var array<float> rpVSB = array.new_float(rpNR, 0.0)
+var array<float> rpVSD = array.new_float(rpNR, 0.0)
+var array<box> dRP = array.new_box()
+
+float bar_range = high - low
+float buyer_share = bar_range > 0 ? (close - low) / bar_range : 0.5
+float nz_volume = nz(volume)
+
+int rpLN = last_bar_index > rpLN_inp ? rpLN_inp - 1 : last_bar_index
+var float price_low_bound = na
+var float price_high_bound = na
+
+if bar_index == last_bar_index - rpLN
+    price_low_bound := low
+    price_high_bound := high
+    price_high_bound
+else if bar_index > last_bar_index - rpLN
+    price_low_bound := math.min(low, price_low_bound)
+    price_high_bound := math.max(high, price_high_bound)
+    price_high_bound
+
+float price_step = (price_high_bound - price_low_bound) / rpNR
+
+if barstate.islast
+    array.fill(rpVST, 0.0)
+    array.fill(rpVSB, 0.0)
+    array.fill(rpVSD, 0.0)
+
+if barstate.islast and not na(nz_volume) and not timeframe.isseconds and rpLN > 0 and price_step > 0 and nz_volume > 0
+
+    if array.size(dRP) > 0
+        for b in dRP
+            box.delete(b)
+        array.clear(dRP)
+
+    for bar_offset = rpLN to 0 by 1
+        int row_idx = 0
+        for price_level = price_low_bound to price_high_bound - price_step by price_step
+            if high[bar_offset] >= price_level and low[bar_offset] < price_level + price_step
+
+                float volume_portion = 0.0
+                if high[bar_offset] == low[bar_offset]
+                    volume_portion := 1.0
+                    volume_portion
+                else if low[bar_offset] >= price_level and high[bar_offset] > price_level + price_step
+                    volume_portion := (price_level + price_step - low[bar_offset]) / (high[bar_offset] - low[bar_offset])
+                    volume_portion
+                else if high[bar_offset] <= price_level + price_step and low[bar_offset] < price_level
+                    volume_portion := (high[bar_offset] - price_level) / (high[bar_offset] - low[bar_offset])
+                    volume_portion
+                else if low[bar_offset] >= price_level and high[bar_offset] <= price_level + price_step
+                    volume_portion := 1.0
+                    volume_portion
+                else
+                    volume_portion := price_step / (high[bar_offset] - low[bar_offset])
+                    volume_portion
+
+                float calculated_value = nz_volume[bar_offset] * volume_portion
+                array.set(rpVST, row_idx, array.get(rpVST, row_idx) + calculated_value)
+
+                float allocated_buy = calculated_value * buyer_share[bar_offset]
+                array.set(rpVSB, row_idx, array.get(rpVSB, row_idx) + allocated_buy)
+
+            row_idx := row_idx + 1
+            row_idx
+
+    int poc_index = array.indexof(rpVST, array.max(rpVST))
+
+    for row_idx = 0 to rpNR - 1 by 1
+        float total_node_vol = array.get(rpVST, row_idx)
+        float buy_node_vol = array.get(rpVSB, row_idx)
+        float net_delta = 2 * buy_node_vol - total_node_vol
+        array.set(rpVSD, row_idx, math.abs(net_delta))
+
+    float max_total_volume = math.max(1.0, array.max(rpVST))
+
+    for row_idx = 0 to rpNR - 1 by 1
+        if array.size(dRP) < 480
+            float row_total_vol = array.get(rpVST, row_idx)
+            float vol_ratio = row_total_vol / max_total_volume
+            float buy_vol = array.get(rpVSB, row_idx)
+            float bbp = 2 * buy_vol - row_total_vol
+
+            if row_idx == poc_index and (show_vp or show_cvd)
+                array.push(dRP, box.new(bar_index[rpLN], price_low_bound + poc_index * price_step, bar_index, price_low_bound + (poc_index + 1.0) * price_step, border_color = color(na), bgcolor = color.new(vpHVC, base_transparency)))
+
+            int base_profile_x = bar_index + int(rpLN * rpW) + vpHO
+
+            if show_vp
+                color volume_color = vol_ratio > vpHVT ? color.from_gradient(vol_ratio, vpHVT, 1.0, vpAVC, vpHVC) : color.from_gradient(vol_ratio, 0.0, vpLVT, color.new(vpAVC, 75), color.new(vpAVC, 20))
+                int end_box_idx = base_profile_x - int(vol_ratio * rpLN * rpW)
+                array.push(dRP, box.new(base_profile_x, price_low_bound + (row_idx + 0.05) * price_step, end_box_idx, price_low_bound + (row_idx + 0.95) * price_step, border_color = color(na), bgcolor = volume_color))
+
+            if show_cvd
+                float delta_pct = row_total_vol > 0 ? bbp / row_total_vol * 100.0 : 0.0
+                bool is_high_delta = math.abs(delta_pct) > 30.0
+                bool is_buy_dominant = bbp >= 0
+
+                color master_node_color = is_buy_dominant ? buy_master : sell_master
+                int node_transparency = is_high_delta ? cvd_trans_high : base_transparency
+                color node_fill_color = color.new(master_node_color, node_transparency)
+
+                int total_width_bars = int(vol_ratio * rpLN * rpW)
+                int end_node_x = base_profile_x - total_width_bars
+
+                string prefix = delta_pct > 0 ? '+' : ''
+                string node_label_text = prefix + str.tostring(delta_pct, '#.#') + '%'
+                color border_c = is_high_delta ? vpHVC : color(na)
+
+                if total_width_bars > 0
+                    array.push(dRP, box.new(base_profile_x, price_low_bound + (row_idx + 0.05) * price_step, end_node_x, price_low_bound + (row_idx + 0.95) * price_step, border_color = border_c, bgcolor = node_fill_color, text = node_label_text, text_halign = text.align_right, text_color = chart.fg_color, text_size = size.auto))
